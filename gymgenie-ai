@@ -1,0 +1,226 @@
+"""
+GymGenie — AI Fitness & Nutrition Coach (MVP)
+- Generates a personalized 7-day workout and meal plan
+- Requires: streamlit, openai (optional), sqlite3 (builtin)
+- Usage:
+    export OPENAI_API_KEY="sk-..."
+    streamlit run gymgenie_app.py
+"""
+
+import streamlit as st
+import os
+import json
+import sqlite3
+from datetime import datetime
+from typing import Dict, Any
+
+# Optional OpenAI import
+try:
+    import openai
+    OPENAI_AVAILABLE = True
+except Exception:
+    OPENAI_AVAILABLE = False
+
+# ---------- Config ----------
+DB_PATH = "gymgenie.db"
+MODEL = "gpt-4o-mini"  # You can change this to "gpt-4o" if available
+
+# ---------- DB helpers ----------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            age INTEGER,
+            sex TEXT,
+            weight_kg REAL,
+            height_cm REAL,
+            goal TEXT,
+            gym_days TEXT,
+            equipment TEXT,
+            dietary_pref TEXT,
+            created_at TEXT
+        )"""
+    )
+    cur.execute(
+        """CREATE TABLE IF NOT EXISTS plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            plan_json TEXT,
+            created_at TEXT,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )"""
+    )
+    conn.commit()
+    conn.close()
+
+def save_user(profile: Dict[str, Any]) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO users (name, age, sex, weight_kg, height_cm, goal, gym_days, equipment, dietary_pref, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            profile.get("name"),
+            profile.get("age"),
+            profile.get("sex"),
+            profile.get("weight_kg"),
+            profile.get("height_cm"),
+            profile.get("goal"),
+            ",".join(profile.get("gym_days", [])),
+            ", ".join(profile.get("equipment", [])),
+            profile.get("dietary_pref"),
+            datetime.utcnow().isoformat(),
+        ),
+    )
+    user_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return user_id
+
+def save_plan(user_id: int, plan: Dict[str, Any]) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO plans (user_id, plan_json, created_at) VALUES (?,?,?)",
+        (user_id, json.dumps(plan, ensure_ascii=False), datetime.utcnow().isoformat()),
+    )
+    plan_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return plan_id
+
+# ---------- Prompt / generation ----------
+SYSTEM_PROMPT = """
+You are GymGenie — an expert AI personal trainer and nutrition coach.
+When asked, produce a JSON object only (no extra commentary) that contains
+a 7-day workout schedule and simple meal suggestions.
+
+Follow this exact schema:
+
+{
+  "summary": "<one-line summary of program>",
+  "daily": {
+    "Day 1": {
+      "workout": {
+        "focus": "Upper body strength",
+        "exercises": [
+          {"name":"Bench Press", "sets":3, "reps":"6-8", "notes":"progressive overload"},
+          ...
+        ],
+        "duration_min": 60
+      },
+      "meals": {
+        "breakfast": "Omelette with spinach",
+        "lunch": "Grilled chicken salad",
+        "dinner": "Salmon + veggies",
+        "snacks": "Greek yogurt"
+      }
+    },
+    ...
+    "Day 7": { ... }
+  },
+  "notes": "short coaching notes and recovery advice"
+}
+
+Base everything on the user's profile: age, sex, weight, height, fitness goal, available gym days,
+available equipment, and dietary preferences. Keep it realistic and motivational.
+Output strictly valid JSON following the schema.
+"""
+
+def generate_plan_with_openai(profile: Dict[str,Any]) -> Dict[str,Any]:
+    if not OPENAI_AVAILABLE:
+        raise RuntimeError("OpenAI python package not installed.")
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY not set.")
+    openai.api_key = api_key
+
+    user_message = f"User profile:\n{json.dumps(profile, ensure_ascii=False)}\nProvide the 7-day GymGenie plan."
+    response = openai.ChatCompletion.create(
+        model=MODEL,
+        messages=[
+            {"role":"system", "content": SYSTEM_PROMPT},
+            {"role":"user", "content": user_message}
+        ],
+        max_tokens=1200,
+        temperature=0.2,
+    )
+    text = response["choices"][0]["message"]["content"]
+    try:
+        plan = json.loads(text)
+    except json.JSONDecodeError:
+        import re
+        m = re.search(r"\{.*\}", text, re.S)
+        plan = json.loads(m.group(0)) if m else {}
+    return plan
+
+def generate_plan_rules(profile: Dict[str,Any]) -> Dict[str,Any]:
+    goal = profile.get("goal","maintain").lower()
+    gym_days = profile.get("gym_days", [])
+    dietary = profile.get("dietary_pref","any")
+
+    days = ["Day "+str(i) for i in range(1,8)]
+    daily = {}
+    for i, day in enumerate(days, start=1):
+        workout = {
+            "focus":"Strength & Conditioning" if i%2==0 else "Mobility & Cardio",
+            "exercises":[
+                {"name":"Push-ups","sets":3,"reps":"10-15"},
+                {"name":"Bodyweight Squats","sets":3,"reps":"15"},
+                {"name":"Plank","sets":3,"reps":"45s"}
+            ],
+            "duration_min":45
+        }
+        meals = {
+            "breakfast":"Omelette + toast" if dietary!="vegan" else "Oats + banana",
+            "lunch":"Chicken salad" if dietary!="vegan" else "Tofu & quinoa bowl",
+            "dinner":"Salmon & veggies" if dietary!="vegan" else "Lentil curry",
+            "snacks":"Greek yogurt or nuts"
+        }
+        daily[day] = {"workout":workout, "meals":meals}
+
+    return {
+        "summary": f"GymGenie 7-day {goal} program.",
+        "daily": daily,
+        "notes": "Stay hydrated, track progress, and rest well."
+    }
+
+# ---------- Streamlit App ----------
+def main():
+    st.set_page_config(page_title="GymGenie AI", layout="centered")
+    st.title("🧞‍♂️ GymGenie — Your AI Fitness & Nutrition Coach")
+    st.write("Get your personalized 7-day gym and meal plan in seconds!")
+
+    init_db()
+
+    with st.form("profile_form"):
+        st.subheader("Tell GymGenie about yourself")
+        name = st.text_input("Name", value="Alex")
+        age = st.number_input("Age", min_value=13, max_value=100, value=30)
+        sex = st.selectbox("Sex", ["Prefer not to say", "Male", "Female", "Other"])
+        weight_kg = st.number_input("Weight (kg)", min_value=30.0, max_value=200.0, value=70.0)
+        height_cm = st.number_input("Height (cm)", min_value=120.0, max_value=230.0, value=175.0)
+        goal = st.selectbox("Goal", ["Lose weight", "Gain muscle", "Maintain fitness"])
+        gym_days = st.multiselect("Which days can you go to the gym?", ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"])
+        equipment = st.multiselect("Equipment available", ["Dumbbells","Barbell","Machines","Resistance Bands","Bodyweight"])
+        dietary_pref = st.selectbox("Dietary preference", ["Any","Vegetarian","Vegan"])
+        submitted = st.form_submit_button("✨ Generate My GymGenie Plan")
+
+    if submitted:
+        profile = {
+            "name": name,
+            "age": age,
+            "sex": sex,
+            "weight_kg": weight_kg,
+            "height_cm": height_cm,
+            "goal": goal,
+            "gym_days": gym_days,
+            "equipment": equipment,
+            "dietary_pref": dietary_pref
+        }
+
+        st.success("Generating your personalized GymGenie plan...")
+
+       
